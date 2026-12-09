@@ -7,6 +7,8 @@
 5. Only accept a profile if all fields match at least two independent states and invalid/wrong-game inputs are rejected. Compare original game vs hack under same emulator and region where possible.
 6. Add fixtures using synthetic byte arrays, then parser tests for bounds, endian, empty slots, eggs, malformed data, and unknown species/move IDs.
 7. Run the app with no emulator, emulator closed, unsupported build, and supported profile; ensure overlay remains responsive and never writes to emulator memory.
+8. Start the tracker before melonDS; verify refused connections back off, then attach once the emulator exposes port 3333. Test attachment during ROM startup so temporary invalid game/save pointers do not close the accepted GDB socket.
+9. After a stable session, simulate a client disconnect and confirm whether the emulator accepts a new GDB client without a restart. Repeat with a melonDS build containing the upstream GDB detach/EOF cleanup fix.
 
 ## Current status
 

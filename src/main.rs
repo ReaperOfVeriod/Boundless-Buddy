@@ -25,6 +25,8 @@ const SAVE_PARTY_COUNT: u32 = 0x18E04;
 const SAVE_PARTY: u32 = 0x18E08;
 const PK5_PARTY_SIZE: usize = 220;
 const PARTY_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const RETRY_INITIAL: Duration = Duration::from_secs(2);
+const RETRY_MAX: Duration = Duration::from_secs(15);
 const BLOCK_POSITIONS: [u8; 128] = [
     0,1,2,3, 0,1,3,2, 0,2,1,3, 0,3,1,2,
     0,2,3,1, 0,3,2,1, 1,0,2,3, 1,0,3,2,
@@ -71,7 +73,10 @@ fn read_mem(stream: &mut TcpStream, address: u32, length: usize) -> std::io::Res
     send_packet(stream, format!("m{address:x},{length:x}").as_bytes())?;
     let response = read_packet(stream)?;
     if response.starts_with(b"E") || response.len() != length * 2 {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "melonDS memory read failed"));
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!(
+            "memory read at 0x{address:08x} for {length} bytes failed (response: {})",
+            String::from_utf8_lossy(&response)
+        )));
     }
     let mut bytes = Vec::with_capacity(length);
     for pair in response.chunks_exact(2) {
@@ -92,6 +97,16 @@ fn read_u32(stream: &mut TcpStream, address: u32) -> std::io::Result<u32> {
 }
 
 fn valid_ram_pointer(p: u32) -> bool { (0x0200_0000..0x0240_0000).contains(&p) }
+
+fn set_status(shared: &Shared, source: &str, note: String) {
+    let mut current = shared.write().unwrap();
+    current.source = source.into();
+    current.note = note;
+}
+
+fn next_retry_delay(current: Duration) -> Duration {
+    std::cmp::min(current.saturating_mul(2), RETRY_MAX)
+}
 
 fn crypt(data: &mut [u8], mut seed: u32) {
     for chunk in data.chunks_exact_mut(2) {
@@ -142,12 +157,24 @@ fn dex_entry(id: u16, form: u8) -> Option<DexEntry> {
 }
 
 fn find_save_image(stream: &mut TcpStream) -> std::io::Result<u32> {
-    let save_control = read_u32(stream, PARTY_COUNT_ADDR)?;
-    if !valid_ram_pointer(save_control) { return Err(std::io::ErrorKind::InvalidData.into()); }
-    let save_control_data = read_u32(stream, save_control + 0x10)?;
-    if !valid_ram_pointer(save_control_data) { return Err(std::io::ErrorKind::InvalidData.into()); }
-    let save = read_u32(stream, save_control_data + 0x34)?;
-    if !valid_ram_pointer(save) { return Err(std::io::ErrorKind::InvalidData.into()); }
+    let save_control = read_u32(stream, PARTY_COUNT_ADDR)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("SaveControl pointer read: {e}")))?;
+    if !valid_ram_pointer(save_control) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+            format!("SaveControl pointer 0x{save_control:08x} is outside RAM")));
+    }
+    let save_control_data = read_u32(stream, save_control + 0x10)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("save data pointer read: {e}")))?;
+    if !valid_ram_pointer(save_control_data) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+            format!("save data pointer 0x{save_control_data:08x} is outside RAM")));
+    }
+    let save = read_u32(stream, save_control_data + 0x34)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("save image pointer read: {e}")))?;
+    if !valid_ram_pointer(save) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+            format!("save image pointer 0x{save:08x} is outside RAM")));
+    }
     Ok(save)
 }
 
@@ -185,13 +212,17 @@ fn read_party(stream: &mut TcpStream, save: u32) -> std::io::Result<Vec<Slot>> {
 }
 
 fn melon_ds_loop(shared: Shared) {
+    let mut retry_delay = RETRY_INITIAL;
+    let mut last_connect_error = String::new();
     loop {
         match TcpStream::connect("127.0.0.1:3333") {
             Ok(socket) => {
                 eprintln!("Connected to melonDS ARM9 GDB");
+                last_connect_error.clear();
                 let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
                 let _ = socket.set_write_timeout(Some(Duration::from_secs(2)));
                 let mut stream = socket;
+                let mut handshake_accepted = false;
                 let result = (|| -> std::io::Result<()> {
                     // melonDS 1.1 requires this initial ack promptly; attaching halts until 'c'.
                     stream.write_all(b"+")?;
@@ -199,45 +230,90 @@ fn melon_ds_loop(shared: Shared) {
                     eprintln!("Sent GDB handshake");
                     let _ = read_packet(&mut stream)?;
                     eprintln!("GDB handshake accepted; continuing emulation");
+                    handshake_accepted = true;
+                    retry_delay = RETRY_INITIAL;
                     send_packet(&mut stream, b"c")?;
                     // melonDS 1.1 can buffer an immediately coalesced second packet after `c`.
                     thread::sleep(Duration::from_millis(100));
-                    // This is a fixed ROM header check, so do it once per connection.
-                    // Re-reading it on every party refresh added a needless GDB round trip.
-                    let game_code = read_mem(&mut stream, 0x023F_FE0C, 6)?;
-                    if game_code != b"IMWE01" {
-                        let mut current = shared.write().unwrap();
-                        current.source = "melonDS game not supported".into();
-                        current.note = format!("Expected Boundless Black 2 (IMWE01); found {}.", String::from_utf8_lossy(&game_code));
-                        drop(current);
-                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unsupported ROM"));
-                    }
-                    let mut save_image = None;
+
+                    // Keep the accepted GDB session alive while the ROM initializes.
+                    // Closing it on a transient game-code or pointer miss can wedge
+                    // melonDS 1.1's stub, which does not clean up every EOF path.
                     loop {
-                        if save_image.is_none() { save_image = Some(find_save_image(&mut stream)?); }
-                        let party = read_party(&mut stream, save_image.unwrap())?;
-                        let mut current = shared.write().unwrap();
-                        current.source = "melonDS 1.1 · read-only".into();
-                        current.party = party;
-                        current.note = "Live party from verified Boundless Black 2 Gen 5 save layout.".into();
-                        drop(current);
-                        thread::sleep(PARTY_POLL_INTERVAL);
+                        match read_mem(&mut stream, 0x023F_FE0C, 6) {
+                            Ok(game_code) if game_code == b"IMWE01" => break,
+                            Ok(game_code) => {
+                                let found = String::from_utf8_lossy(&game_code);
+                                set_status(&shared, "melonDS game not supported", format!(
+                                    "Expected Boundless Black 2 (IMWE01); found {found}. Waiting on the same connection."
+                                ));
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                                set_status(&shared, "melonDS initializing", format!(
+                                    "GDB is connected; waiting for readable game memory. {e}"
+                                ));
+                            }
+                            Err(e) => return Err(std::io::Error::new(e.kind(), format!("game-code read: {e}"))),
+                        }
+                        thread::sleep(Duration::from_secs(2));
+                    }
+
+                    let save_image = loop {
+                        match find_save_image(&mut stream) {
+                            Ok(save) => break save,
+                            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                                set_status(&shared, "melonDS waiting for save", format!(
+                                    "GDB is connected; waiting for the save pointers to become valid. {e}"
+                                ));
+                                thread::sleep(Duration::from_secs(2));
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    };
+
+                    loop {
+                        match read_party(&mut stream, save_image) {
+                            Ok(party) => {
+                                let mut current = shared.write().unwrap();
+                                current.source = "melonDS 1.1 · read-only".into();
+                                current.party = party;
+                                current.note = "Live party from verified Boundless Black 2 Gen 5 save layout.".into();
+                                drop(current);
+                                thread::sleep(PARTY_POLL_INTERVAL);
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                                set_status(&shared, "melonDS waiting for save", format!(
+                                    "GDB is still connected; retrying the party read. {e}"
+                                ));
+                                thread::sleep(Duration::from_secs(2));
+                            }
+                            Err(e) => return Err(std::io::Error::new(e.kind(), format!("party read: {e}"))),
+                        }
                     }
                 })();
                 drop(stream); // after 'c', disconnect leaves emulation running
-                if let Err(ref e) = result { eprintln!("melonDS GDB session ended: {e}"); }
-                let mut current = shared.write().unwrap();
-                current.source = "manual (melonDS disconnected)".into();
-                current.note = format!("Waiting for melonDS ARM9 GDB on 127.0.0.1:3333. {}", result.err().map(|e| e.to_string()).unwrap_or_default());
+                if let Err(ref e) = result {
+                    eprintln!("melonDS GDB session ended: {e}");
+                    set_status(&shared, "manual (melonDS disconnected)", format!(
+                        "Waiting for melonDS ARM9 GDB on 127.0.0.1:3333. {e}"
+                    ));
+                    retry_delay = if handshake_accepted { RETRY_INITIAL } else { retry_delay };
+                    retry_delay = next_retry_delay(retry_delay);
+                }
             }
             Err(e) => {
-                eprintln!("Cannot connect to melonDS ARM9 GDB: {e}");
-                let mut current = shared.write().unwrap();
-                current.source = "manual (melonDS disconnected)".into();
-                current.note = format!("Waiting for melonDS ARM9 GDB on 127.0.0.1:3333. {e}");
+                let message = e.to_string();
+                if message != last_connect_error {
+                    eprintln!("Cannot connect to melonDS ARM9 GDB: {e}");
+                    last_connect_error = message;
+                }
+                set_status(&shared, "manual (melonDS disconnected)", format!(
+                    "Waiting for melonDS ARM9 GDB on 127.0.0.1:3333. {e}"
+                ));
+                retry_delay = next_retry_delay(retry_delay);
             }
         }
-        thread::sleep(Duration::from_secs(2));
+        thread::sleep(retry_delay);
     }
 }
 
