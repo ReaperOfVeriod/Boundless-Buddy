@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Boundless Black 2 Party</title>
+<style>
+:root{color-scheme:dark;font:600 15px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;--mint:#69e6a0;--cyan:#68deeb;--ink:#0c1320;--line:#ffffff12}
+*{box-sizing:border-box}
+body{margin:0;width:344px;padding:10px;background:transparent;color:#f5f7fc}
+.panel{position:relative;overflow:hidden;padding:7px 12px;border:1px solid #6be4da;border-radius:20px;background:linear-gradient(145deg,#172437f5 0%,#101827f5 55%,#111b29f5 100%);box-shadow:0 12px 32px #0007,inset 0 1px #ffffff12}
+.panel:before{content:"";position:absolute;inset:0 18px auto;height:1px;background:linear-gradient(90deg,transparent,#a4fff2bb,transparent);pointer-events:none}
+.row{position:relative;display:flex;align-items:center;gap:12px;min-height:62px;padding:7px 2px}
+.row+.row{border-top:1px solid var(--line)}
+.sprite-wrap{display:grid;place-items:center;width:54px;height:50px;flex:none;border-radius:14px;background:radial-gradient(ellipse,#d8efff16 0%,#d8efff00 72%)}
+.sprite{display:block;width:52px;height:52px;object-fit:contain;image-rendering:pixelated;filter:drop-shadow(0 3px 3px #0007);animation:idle-bob 2.8s ease-in-out infinite;transform-origin:50% 80%}
+.row:nth-child(2) .sprite{animation-delay:-.8s}.row:nth-child(3) .sprite{animation-delay:-1.6s}
+.mon{min-width:0;flex:1;padding-right:2px}
+.mon-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin:0 0 8px}
+.name{overflow:hidden;margin:0;color:#f5f7fc;font-size:15px;font-weight:750;letter-spacing:.015em;text-overflow:ellipsis;white-space:nowrap;text-shadow:0 1px 5px #0008}
+.hp-value{display:flex;flex:none;gap:3px;align-items:baseline;font-size:12px;font-weight:750;font-variant-numeric:tabular-nums;letter-spacing:.025em}
+.hp-current{color:var(--hp-color,#b8c9da);transition:color .3s ease}
+.hp-divider{color:#7f91a8;font-weight:500}
+.hp-max{color:#72b7ff;text-shadow:0 0 8px #398eff40}
+.hpbar{height:9px;overflow:hidden;border:1px solid #ffffff0d;border-radius:99px;background:#050a12a8;box-shadow:inset 0 1px 3px #0009}
+.hpfill{height:100%;min-width:3px;border-radius:inherit;box-shadow:0 0 9px color-mix(in srgb,var(--hp-color) 45%,transparent);transition:width .55s cubic-bezier(.2,.8,.2,1),background-color .3s ease;background:linear-gradient(180deg,color-mix(in srgb,var(--hp-color) 82%,white),var(--hp-color))}
+.muted{margin:10px 3px 4px;color:#bac7d8;font-size:12px}
+@keyframes idle-bob{0%,100%{transform:translateY(0)}50%{transform:translateY(-3px)}}
+@media(prefers-reduced-motion:reduce){.sprite{animation:none}.hpfill{transition:none}}
+</style>
+</head>
+<body>
+<main class="panel" aria-label="Pokémon party"><div id="party"></div><p class="muted" id="note" aria-live="polite"></p></main>
+<script>
+const esc=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let lastParty='';
+async function draw(){try{const s=await(await fetch('/api/state',{cache:'no-store'})).json();const party=JSON.stringify(s.party);if(party!==lastParty){lastParty=party;document.querySelector('#party').innerHTML=s.party.length?s.party.map(p=>{const name=p.nickname||'—';const art=p.sprite_url?`<img class="sprite" loading="lazy" src="${esc(p.sprite_url)}" alt="${esc(name)}">`:'<span class="sprite"></span>';const hpKnown=p.hp!=null&&p.max_hp!=null;const hpText=hpKnown?`${p.hp} / ${p.max_hp}`:'— / —';const pct=hpKnown&&p.max_hp>0?Math.max(0,Math.min(100,(p.hp||0)*100/p.max_hp)):0;const color=!hpKnown?'#b8c9da':pct<=15?'#fa7180':pct<50?'#f2c95a':'#68e29a';const hpCurrent=hpKnown?esc(p.hp):'—';const hpMax=hpKnown?esc(p.max_hp):'—';return `<div class="row"><div class="sprite-wrap">${art}</div><div class="mon"><div class="mon-head"><div class="name">${esc(name)}</div><div class="hp-value" aria-label="HP ${esc(hpText)}" style="--hp-color:${color}"><span class="hp-current">${hpCurrent}</span><span class="hp-divider">/</span><span class="hp-max">${hpMax}</span></div></div><div class="hpbar" role="img" aria-label="HP ${Math.round(pct)}%"><div class="hpfill" style="--hp-color:${color};width:${pct}%"></div></div></div></div>`}).join(''):'<p class="muted">No party data available yet.</p>'}document.querySelector('#note').textContent=''}catch{document.querySelector('#note').textContent='Tracker API unavailable.'}}
+draw();setInterval(draw,2000);
+</script>
+</body>
+</html>
