@@ -10,6 +10,8 @@ struct Slot {
     hp: Option<u16>,
     max_hp: Option<u16>,
     #[serde(default)]
+    level: Option<u8>,
+    #[serde(default)]
     sprite_url: Option<String>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -27,6 +29,23 @@ const PK5_PARTY_SIZE: usize = 220;
 const PARTY_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const RETRY_INITIAL: Duration = Duration::from_secs(2);
 const RETRY_MAX: Duration = Duration::from_secs(15);
+// Black 2's live battle objects: GameSystem -> proc system -> battle proc ->
+// main module -> client 0's BTL_POKEPARAM pointers. These addresses are also
+// used by the Boundless-aware Gen 5 reader.
+const GAME_SYSTEM_PTR: u32 = 0x0214_10F4;
+const BATTLE_OVERLAY_ID: u32 = 167;
+const PROC_SYSTEM_OFFSET: u32 = 0x08;
+const CURRENT_PROC_OFFSET: u32 = 0x08;
+const PROC_OVERLAY_OFFSET: u32 = 0x04;
+const PROC_WORK_OFFSET: u32 = 0x14;
+const BATTLE_PARTIES_OFFSET: u32 = 0xCC;
+const BATTLE_PARTY_STRIDE: usize = 0x1C;
+const BATTLE_MON_READ_SIZE: usize = 0x1A;
+const BATTLE_MON_SPECIES_OFFSET: usize = 0x0C;
+const BATTLE_MON_MAX_HP_OFFSET: usize = 0x0E;
+const BATTLE_MON_HP_OFFSET: usize = 0x10;
+const BATTLE_MON_LEVEL_OFFSET: usize = 0x18;
+const BATTLE_MON_PARTY_INDEX_OFFSET: usize = 0x19;
 const BLOCK_POSITIONS: [u8; 128] = [
     0,1,2,3, 0,1,3,2, 0,2,1,3, 0,3,1,2,
     0,2,3,1, 0,3,2,1, 1,0,2,3, 1,0,3,2,
@@ -206,9 +225,77 @@ fn read_party(stream: &mut TcpStream, save: u32) -> std::io::Result<Vec<Slot>> {
         let entry = dex_entry(species, form);
         let nickname = entry.as_ref().map(|e| e.name.clone()).unwrap_or_else(|| format!("Species {species}"));
         let sprite_url = entry.map(|e| format!("https://magickappy.github.io/boundless-black-2/docs/{}", e.sprite));
-        party.push(Slot { species_id: Some(species), nickname, hp: Some(hp), max_hp: Some(max_hp), sprite_url });
+        party.push(Slot { species_id: Some(species), nickname, hp: Some(hp), max_hp: Some(max_hp), level: Some(level), sprite_url });
     }
     Ok(party)
+}
+
+struct LiveHpProbe {
+    matched: usize,
+    diagnostic: String,
+}
+
+fn overlay_live_hp(stream: &mut TcpStream, party: &mut [Slot]) -> std::io::Result<LiveHpProbe> {
+    let mut updates = Vec::new();
+    let mut mismatches = Vec::new();
+    let game_system = read_u32(stream, GAME_SYSTEM_PTR)?;
+    if !valid_ram_pointer(game_system) {
+        return Ok(LiveHpProbe { matched: 0, diagnostic: format!("GameSystem pointer 0x{game_system:08x} is invalid") });
+    }
+    let proc_system = read_u32(stream, game_system + PROC_SYSTEM_OFFSET)?;
+    if !valid_ram_pointer(proc_system) {
+        return Ok(LiveHpProbe { matched: 0, diagnostic: format!("proc-system pointer 0x{proc_system:08x} is invalid") });
+    }
+    let battle_proc = read_u32(stream, proc_system + CURRENT_PROC_OFFSET)?;
+    if !valid_ram_pointer(battle_proc) {
+        return Ok(LiveHpProbe { matched: 0, diagnostic: format!("current-proc pointer 0x{battle_proc:08x} is invalid") });
+    }
+    let overlay = read_u32(stream, battle_proc + PROC_OVERLAY_OFFSET)?;
+    if overlay != BATTLE_OVERLAY_ID {
+        return Ok(LiveHpProbe { matched: 0, diagnostic: format!("battle not active (current overlay {overlay}, expected {BATTLE_OVERLAY_ID})") });
+    }
+    let main = read_u32(stream, battle_proc + PROC_WORK_OFFSET)?;
+    if !valid_ram_pointer(main) {
+        return Ok(LiveHpProbe { matched: 0, diagnostic: format!("battle-module pointer 0x{main:08x} is invalid") });
+    }
+    let party_data = read_mem(stream, main + BATTLE_PARTIES_OFFSET, BATTLE_PARTY_STRIDE)?;
+    let count = u32::from_le_bytes(party_data[0x18..0x1C].try_into().unwrap()).min(6) as usize;
+    for battle_slot in 0..count {
+        let start = battle_slot * 4;
+        let mon = u32::from_le_bytes(party_data[start..start + 4].try_into().unwrap());
+        if !valid_ram_pointer(mon) { continue; }
+        let data = read_mem(stream, mon, BATTLE_MON_READ_SIZE)?;
+        let species = u16::from_le_bytes([data[BATTLE_MON_SPECIES_OFFSET], data[BATTLE_MON_SPECIES_OFFSET + 1]]);
+        let max_hp = u16::from_le_bytes([data[BATTLE_MON_MAX_HP_OFFSET], data[BATTLE_MON_MAX_HP_OFFSET + 1]]);
+        let hp = u16::from_le_bytes([data[BATTLE_MON_HP_OFFSET], data[BATTLE_MON_HP_OFFSET + 1]]);
+        let level = data[BATTLE_MON_LEVEL_OFFSET];
+        let party_index = data[BATTLE_MON_PARTY_INDEX_OFFSET] as usize;
+        let Some(slot) = party.get(party_index) else {
+            mismatches.push(format!("battle mon {battle_slot}: party index {party_index} is out of range"));
+            continue;
+        };
+        if Some(species) != slot.species_id || level == 0 || level > 100
+            || slot.level.is_some_and(|saved_level| level < saved_level)
+            || max_hp == 0 || hp > max_hp
+        {
+            mismatches.push(format!(
+                "battle mon {battle_slot} -> party {}: live species={species}, Lv.{level}, HP={hp}/{max_hp}; save species={:?}, Lv.{:?}",
+                party_index + 1, slot.species_id, slot.level
+            ));
+            continue;
+        }
+        updates.push((party_index, hp, max_hp));
+    }
+    for (index, hp, max_hp) in &updates {
+        party[*index].hp = Some(*hp);
+        party[*index].max_hp = Some(*max_hp);
+    }
+    let diagnostic = if mismatches.is_empty() {
+        format!("matched {}/{} live battle-party slots", updates.len(), count)
+    } else {
+        format!("matched {}/{}; {}", updates.len(), count, mismatches.join(" | "))
+    };
+    Ok(LiveHpProbe { matched: updates.len(), diagnostic })
 }
 
 fn melon_ds_loop(shared: Shared) {
@@ -219,16 +306,22 @@ fn melon_ds_loop(shared: Shared) {
             Ok(socket) => {
                 eprintln!("Connected to melonDS ARM9 GDB");
                 last_connect_error.clear();
-                let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+                // melonDS 1.1 may take longer to answer the first GDB packet
+                // after a client attaches. A short timeout drops the session
+                // during qSupported and leaves another stale server socket.
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
                 let _ = socket.set_write_timeout(Some(Duration::from_secs(2)));
                 let mut stream = socket;
                 let mut handshake_accepted = false;
+                let mut last_live_diagnostic = String::new();
                 let result = (|| -> std::io::Result<()> {
                     // melonDS 1.1 requires this initial ack promptly; attaching halts until 'c'.
                     stream.write_all(b"+")?;
                     send_packet(&mut stream, b"qSupported:")?;
                     eprintln!("Sent GDB handshake");
-                    let _ = read_packet(&mut stream)?;
+                    let _ = read_packet(&mut stream).map_err(|e| {
+                        std::io::Error::new(e.kind(), format!("GDB qSupported reply: {e}"))
+                    })?;
                     eprintln!("GDB handshake accepted; continuing emulation");
                     handshake_accepted = true;
                     retry_delay = RETRY_INITIAL;
@@ -273,11 +366,32 @@ fn melon_ds_loop(shared: Shared) {
 
                     loop {
                         match read_party(&mut stream, save_image) {
-                            Ok(party) => {
+                            Ok(mut party) => {
+                                let live_diagnostic = match overlay_live_hp(&mut stream, &mut party) {
+                                    Ok(probe) => {
+                                        // Keep diagnostics quiet unless the observed
+                                        // candidate layout result changes.
+                                        if probe.diagnostic != last_live_diagnostic {
+                                            eprintln!("Live HP probe: {}", probe.diagnostic);
+                                            last_live_diagnostic = probe.diagnostic.clone();
+                                        }
+                                        if !party.is_empty() && probe.matched == party.len() {
+                                            "Live HP verified against the current party.".to_string()
+                                        } else {
+                                            format!("Live HP probe: {}. Showing save-backed HP.", probe.diagnostic)
+                                        }
+                                    }
+                                    // The complete RSP error packet was consumed, so
+                                    // retain save-backed HP and keep this connection.
+                                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                                        format!("Live HP read failed; showing save-backed HP: {e}")
+                                    }
+                                    Err(e) => return Err(std::io::Error::new(e.kind(), format!("live HP read: {e}"))),
+                                };
                                 let mut current = shared.write().unwrap();
                                 current.source = "melonDS 1.1 · read-only".into();
                                 current.party = party;
-                                current.note = "Live party from verified Boundless Black 2 Gen 5 save layout.".into();
+                                current.note = format!("Live party from verified Boundless Black 2 Gen 5 save layout. {live_diagnostic}");
                                 drop(current);
                                 thread::sleep(PARTY_POLL_INTERVAL);
                             }
