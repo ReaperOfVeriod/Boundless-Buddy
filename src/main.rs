@@ -1,6 +1,6 @@
 use axum::{extract::State, routing::{get, put}, Json, Router};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, io::{Read, Write}, net::TcpStream, sync::{Arc, OnceLock, RwLock}, thread, time::Duration};
+use std::{collections::HashMap, io::{IsTerminal, Read, Write}, net::TcpStream, sync::{Arc, OnceLock, RwLock}, thread, time::Duration};
 use tower_http::{cors::CorsLayer, services::ServeDir};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -15,11 +15,15 @@ struct Slot {
     sprite_url: Option<String>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct Snapshot { game: String, source: String, party: Vec<Slot>, note: String }
+struct Snapshot { game: String, source: String, party: Vec<Slot>, note: String, #[serde(default)] event: String }
 type Shared = Arc<RwLock<Snapshot>>;
 async fn get_state(State(s): State<Shared>) -> Json<Snapshot> { Json(s.read().unwrap().clone()) }
 async fn update(State(s): State<Shared>, Json(v): Json<Snapshot>) -> Json<Snapshot> {
-    *s.write().unwrap() = v.clone(); Json(v)
+    let mut current = s.write().unwrap();
+    let mut updated = v;
+    updated.event = current.event.clone();
+    *current = updated.clone();
+    Json(updated)
 }
 
 const PARTY_COUNT_ADDR: u32 = 0x0209_A338;
@@ -121,6 +125,90 @@ fn set_status(shared: &Shared, source: &str, note: String) {
     let mut current = shared.write().unwrap();
     current.source = source.into();
     current.note = note;
+}
+
+fn report_event(shared: &Shared, terminal_ui: bool, message: impl Into<String>) {
+    let message = message.into();
+    if terminal_ui {
+        shared.write().unwrap().event = message;
+    } else {
+        eprintln!("{message}");
+    }
+}
+
+fn terminal_row(out: &mut impl Write, text: &str) {
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let separator = usize::from(!line.is_empty());
+        if line.chars().count() + separator + word.chars().count() > 59 && !line.is_empty() {
+            let _ = writeln!(out, "│ {:<59}│", line);
+            line.clear();
+        }
+        if !line.is_empty() { line.push(' '); }
+        if word.chars().count() > 59 {
+            for chunk in word.chars().collect::<Vec<_>>().chunks(59) {
+                if !line.is_empty() {
+                    let _ = writeln!(out, "│ {:<59}│", line);
+                    line.clear();
+                }
+                line.extend(chunk);
+                if line.chars().count() == 59 {
+                    let _ = writeln!(out, "│ {:<59}│", line);
+                    line.clear();
+                }
+            }
+        } else {
+            line.push_str(word);
+        }
+    }
+    if !line.is_empty() || text.is_empty() {
+        let _ = writeln!(out, "│ {:<59}│", line);
+    }
+}
+
+fn render_terminal(shared: &Shared, overlay_url: &str) {
+    let snapshot = shared.read().unwrap().clone();
+    let mut out = std::io::stdout().lock();
+    let _ = write!(out, "\x1b[2J\x1b[H");
+    let _ = writeln!(out, "\x1b[1;36m╭─ Boundless Buddy ──────────────────────────────────────────╮\x1b[0m");
+    terminal_row(&mut out, &snapshot.game);
+    terminal_row(&mut out, &format!("OBS overlay  {overlay_url}"));
+    let status_color = if snapshot.source.contains("read-only") { "32" }
+        else if snapshot.source.contains("disconnected") { "31" }
+        else { "33" };
+    let source: String = snapshot.source.chars().take(46).collect();
+    let _ = write!(out, "│ melonDS      \x1b[{status_color}m{:<46}\x1b[0m│\n", source);
+    let _ = writeln!(out, "├────────────────────────────────────────────────────────────┤");
+    let _ = writeln!(out, "│ PARTY                                                      │");
+    if snapshot.party.is_empty() {
+        terminal_row(&mut out, "Waiting for party data…");
+    } else {
+        for mon in snapshot.party.iter().take(6) {
+            let (current, max) = match (mon.hp, mon.max_hp) {
+                (Some(hp), Some(max_hp)) if max_hp > 0 => (hp, max_hp),
+                _ => (0, 0),
+            };
+            let pct = if max > 0 { (current as usize * 100 / max as usize).min(100) } else { 0 };
+            let filled = pct * 12 / 100;
+            let bar = format!("{}{}", "━".repeat(filled), "╌".repeat(12 - filled));
+            let color = if max == 0 { "90" } else if pct <= 15 { "31" } else if pct < 50 { "33" } else { "32" };
+            let hp = if max > 0 { format!("{current}/{max}") } else { "--/--".into() };
+            let name = if mon.nickname.chars().count() > 20 {
+                format!("{}…", mon.nickname.chars().take(19).collect::<String>())
+            } else { mon.nickname.clone() };
+            let _ = writeln!(out, "│ {:<20} {:>7}  \x1b[{color}m{bar}\x1b[0m                 │", name, hp);
+        }
+    }
+    let _ = writeln!(out, "├────────────────────────────────────────────────────────────┤");
+    if !snapshot.note.is_empty() {
+        terminal_row(&mut out, &snapshot.note);
+    }
+    if !snapshot.event.is_empty() {
+        terminal_row(&mut out, &snapshot.event);
+    }
+    terminal_row(&mut out, "Refresh: 5s  •  Ctrl+C to stop");
+    let _ = writeln!(out, "╰────────────────────────────────────────────────────────────╯");
+    let _ = out.flush();
 }
 
 fn next_retry_delay(current: Duration) -> Duration {
@@ -298,13 +386,13 @@ fn overlay_live_hp(stream: &mut TcpStream, party: &mut [Slot]) -> std::io::Resul
     Ok(LiveHpProbe { matched: updates.len(), diagnostic })
 }
 
-fn melon_ds_loop(shared: Shared) {
+fn melon_ds_loop(shared: Shared, terminal_ui: bool) {
     let mut retry_delay = RETRY_INITIAL;
     let mut last_connect_error = String::new();
     loop {
         match TcpStream::connect("127.0.0.1:3333") {
             Ok(socket) => {
-                eprintln!("Connected to melonDS ARM9 GDB");
+                report_event(&shared, terminal_ui, "Connected to melonDS ARM9 GDB");
                 last_connect_error.clear();
                 // melonDS 1.1 may take longer to answer the first GDB packet
                 // after a client attaches. A short timeout drops the session
@@ -318,11 +406,11 @@ fn melon_ds_loop(shared: Shared) {
                     // melonDS 1.1 requires this initial ack promptly; attaching halts until 'c'.
                     stream.write_all(b"+")?;
                     send_packet(&mut stream, b"qSupported:")?;
-                    eprintln!("Sent GDB handshake");
+                    report_event(&shared, terminal_ui, "Sent GDB handshake");
                     let _ = read_packet(&mut stream).map_err(|e| {
                         std::io::Error::new(e.kind(), format!("GDB qSupported reply: {e}"))
                     })?;
-                    eprintln!("GDB handshake accepted; continuing emulation");
+                    report_event(&shared, terminal_ui, "GDB handshake accepted; continuing emulation");
                     handshake_accepted = true;
                     retry_delay = RETRY_INITIAL;
                     send_packet(&mut stream, b"c")?;
@@ -372,7 +460,7 @@ fn melon_ds_loop(shared: Shared) {
                                         // Keep diagnostics quiet unless the observed
                                         // candidate layout result changes.
                                         if probe.diagnostic != last_live_diagnostic {
-                                            eprintln!("Live HP probe: {}", probe.diagnostic);
+                                            report_event(&shared, terminal_ui, format!("Live HP probe: {}", probe.diagnostic));
                                             last_live_diagnostic = probe.diagnostic.clone();
                                         }
                                         if !party.is_empty() && probe.matched == party.len() {
@@ -407,7 +495,7 @@ fn melon_ds_loop(shared: Shared) {
                 })();
                 drop(stream); // after 'c', disconnect leaves emulation running
                 if let Err(ref e) = result {
-                    eprintln!("melonDS GDB session ended: {e}");
+                    report_event(&shared, terminal_ui, format!("melonDS GDB session ended: {e}"));
                     set_status(&shared, "manual (melonDS disconnected)", format!(
                         "Waiting for melonDS ARM9 GDB on 127.0.0.1:3333. {e}"
                     ));
@@ -418,7 +506,7 @@ fn melon_ds_loop(shared: Shared) {
             Err(e) => {
                 let message = e.to_string();
                 if message != last_connect_error {
-                    eprintln!("Cannot connect to melonDS ARM9 GDB: {e}");
+                    report_event(&shared, terminal_ui, format!("Cannot connect to melonDS ARM9 GDB: {e}"));
                     last_connect_error = message;
                 }
                 set_status(&shared, "manual (melonDS disconnected)", format!(
@@ -433,13 +521,31 @@ fn melon_ds_loop(shared: Shared) {
 
 #[tokio::main]
 async fn main() {
-    let state: Shared = Arc::new(RwLock::new(Snapshot { game:"Pokémon Boundless Black 2".into(), source:"manual".into(), party:vec![], note:"Automatic memory reading is not configured or verified.".into() }));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("Boundless Buddy — Pokémon Boundless Black 2 OBS tracker\n\nUSAGE:\n    boundless-tracker [--no-ui]\n\nStarts the local overlay at http://127.0.0.1:8787 and connects to melonDS ARM9 GDB on port 3333.\nThe terminal dashboard is enabled automatically when run interactively. Use --no-ui for plain logs.");
+        return;
+    }
+    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
+        println!("boundless-tracker {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    let terminal_ui = !args.iter().any(|arg| arg == "--no-ui") && std::io::stdout().is_terminal();
+    let state: Shared = Arc::new(RwLock::new(Snapshot { game:"Pokémon Boundless Black 2".into(), source:"Waiting for melonDS".into(), party:vec![], note:"Enable the ARM9 GDB stub in melonDS; the tracker will connect automatically.".into(), event:String::new() }));
     let tracker_state = state.clone();
-    thread::spawn(move || melon_ds_loop(tracker_state));
+    thread::spawn(move || melon_ds_loop(tracker_state, terminal_ui));
+    let overlay_url = "http://127.0.0.1:8787";
+    if terminal_ui {
+        let ui_state = state.clone();
+        thread::spawn(move || loop {
+            render_terminal(&ui_state, overlay_url);
+            thread::sleep(Duration::from_secs(1));
+        });
+    }
     let app = Router::new().route("/api/state", get(get_state)).route("/api/state", put(update))
         .nest_service("/", ServeDir::new("web"))
         .layer(CorsLayer::permissive()).with_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8787").await.unwrap();
-    println!("Overlay: http://127.0.0.1:8787");
+    if !terminal_ui { println!("Overlay: {overlay_url}"); }
     axum::serve(listener, app).await.unwrap();
 }
