@@ -61,7 +61,7 @@ const BLOCK_POSITIONS: [u8; 128] = [
     0,2,3,1, 0,3,2,1, 1,0,2,3, 1,0,3,2,
 ];
 
-fn read_packet(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+fn read_packet(stream: &mut TcpStream, acknowledge: bool) -> std::io::Result<Vec<u8>> {
     let mut byte = [0u8; 1];
     loop {
         stream.read_exact(&mut byte)?;
@@ -79,7 +79,7 @@ fn read_packet(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     }
     let mut checksum = [0u8; 2];
     stream.read_exact(&mut checksum)?;
-    stream.write_all(b"+")?;
+    if acknowledge { stream.write_all(b"+")?; }
     Ok(data)
 }
 
@@ -92,9 +92,9 @@ fn send_packet(stream: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
     stream.flush()
 }
 
-fn read_mem(stream: &mut TcpStream, address: u32, length: usize) -> std::io::Result<Vec<u8>> {
+fn read_mem(stream: &mut TcpStream, address: u32, length: usize, no_ack_mode: bool) -> std::io::Result<Vec<u8>> {
     send_packet(stream, format!("m{address:x},{length:x}").as_bytes())?;
-    let response = read_packet(stream)?;
+    let response = read_packet(stream, !no_ack_mode)?;
     if response.starts_with(b"E") || response.len() != length * 2 {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!(
             "memory read at 0x{address:08x} for {length} bytes failed (response: {})",
@@ -114,8 +114,8 @@ fn hex_nibble(b: u8) -> Option<u8> {
     match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None }
 }
 
-fn read_u32(stream: &mut TcpStream, address: u32) -> std::io::Result<u32> {
-    let b = read_mem(stream, address, 4)?;
+fn read_u32(stream: &mut TcpStream, address: u32, no_ack_mode: bool) -> std::io::Result<u32> {
+    let b = read_mem(stream, address, 4, no_ack_mode)?;
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
@@ -200,13 +200,29 @@ fn render_terminal(shared: &Shared, overlay_url: &str) {
         }
     }
     let _ = writeln!(out, "├────────────────────────────────────────────────────────────┤");
-    if !snapshot.note.is_empty() {
-        terminal_row(&mut out, &snapshot.note);
-    }
-    if !snapshot.event.is_empty() {
-        terminal_row(&mut out, &snapshot.event);
-    }
-    terminal_row(&mut out, "Refresh: 5s  •  Ctrl+C to stop");
+    let status = if snapshot.source.contains("disconnected") {
+        "Status: Reconnecting to melonDS"
+    } else if snapshot.source.contains("not supported") {
+        "Status: ROM not recognized"
+    } else if snapshot.source.contains("initializing") {
+        "Status: Connected · waiting for game memory"
+    } else if snapshot.source.contains("waiting for save") {
+        "Status: Connected · waiting for save data"
+    } else if snapshot.note.contains("battle not active") {
+        "Status: Outside battle · showing save HP"
+    } else if snapshot.note.contains("Live HP verified") {
+        "Status: Battle active · live HP"
+    } else if snapshot.note.contains("Live HP read failed") || snapshot.note.contains("Showing save-backed HP") {
+        "Status: Live HP unavailable · showing save HP"
+    } else if snapshot.source.contains("Waiting for melonDS") {
+        "Status: Waiting for melonDS"
+    } else if snapshot.party.is_empty() {
+        "Status: Waiting for party data"
+    } else {
+        "Status: Party loaded · live HP updates in battle"
+    };
+    terminal_row(&mut out, status);
+    terminal_row(&mut out, "Refresh: every 5s  ·  Ctrl+C to stop");
     let _ = writeln!(out, "╰────────────────────────────────────────────────────────────╯");
     let _ = out.flush();
 }
@@ -263,20 +279,20 @@ fn dex_entry(id: u16, form: u8) -> Option<DexEntry> {
     }).get(&(id, form)).or_else(|| DEX.get().and_then(|d| d.get(&(id, 0)))).cloned()
 }
 
-fn find_save_image(stream: &mut TcpStream) -> std::io::Result<u32> {
-    let save_control = read_u32(stream, PARTY_COUNT_ADDR)
+fn find_save_image(stream: &mut TcpStream, no_ack_mode: bool) -> std::io::Result<u32> {
+    let save_control = read_u32(stream, PARTY_COUNT_ADDR, no_ack_mode)
         .map_err(|e| std::io::Error::new(e.kind(), format!("SaveControl pointer read: {e}")))?;
     if !valid_ram_pointer(save_control) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
             format!("SaveControl pointer 0x{save_control:08x} is outside RAM")));
     }
-    let save_control_data = read_u32(stream, save_control + 0x10)
+    let save_control_data = read_u32(stream, save_control + 0x10, no_ack_mode)
         .map_err(|e| std::io::Error::new(e.kind(), format!("save data pointer read: {e}")))?;
     if !valid_ram_pointer(save_control_data) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
             format!("save data pointer 0x{save_control_data:08x} is outside RAM")));
     }
-    let save = read_u32(stream, save_control_data + 0x34)
+    let save = read_u32(stream, save_control_data + 0x34, no_ack_mode)
         .map_err(|e| std::io::Error::new(e.kind(), format!("save image pointer read: {e}")))?;
     if !valid_ram_pointer(save) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
@@ -285,9 +301,9 @@ fn find_save_image(stream: &mut TcpStream) -> std::io::Result<u32> {
     Ok(save)
 }
 
-fn read_party(stream: &mut TcpStream, save: u32) -> std::io::Result<Vec<Slot>> {
+fn read_party(stream: &mut TcpStream, save: u32, no_ack_mode: bool) -> std::io::Result<Vec<Slot>> {
     // Include the count/padding plus the first two records in one <=575-byte request.
-    let prefix = read_mem(stream, save + SAVE_PARTY_COUNT, 4 + PK5_PARTY_SIZE * 2)?;
+    let prefix = read_mem(stream, save + SAVE_PARTY_COUNT, 4 + PK5_PARTY_SIZE * 2, no_ack_mode)?;
     let count = prefix[0].min(6);
     let total = count as usize * PK5_PARTY_SIZE;
     let mut records = Vec::with_capacity(total);
@@ -298,7 +314,7 @@ fn read_party(stream: &mut TcpStream, save: u32) -> std::io::Result<Vec<Slot>> {
         // melonDS 1.1's GDB stub accepts at most 575 bytes per memory read.
         // Two party records (440 bytes) fit comfortably under that limit.
         let length = (total - offset).min(PK5_PARTY_SIZE * 2);
-        records.extend(read_mem(stream, save + SAVE_PARTY + offset as u32, length)?);
+        records.extend(read_mem(stream, save + SAVE_PARTY + offset as u32, length, no_ack_mode)?);
         offset += length;
     }
     let mut party = Vec::new();
@@ -323,36 +339,40 @@ struct LiveHpProbe {
     diagnostic: String,
 }
 
-fn overlay_live_hp(stream: &mut TcpStream, party: &mut [Slot]) -> std::io::Result<LiveHpProbe> {
+fn overlay_live_hp(stream: &mut TcpStream, party: &mut [Slot], no_ack_mode: bool) -> std::io::Result<LiveHpProbe> {
     let mut updates = Vec::new();
     let mut mismatches = Vec::new();
-    let game_system = read_u32(stream, GAME_SYSTEM_PTR)?;
+    let game_system = read_u32(stream, GAME_SYSTEM_PTR, no_ack_mode)?;
     if !valid_ram_pointer(game_system) {
         return Ok(LiveHpProbe { matched: 0, diagnostic: format!("GameSystem pointer 0x{game_system:08x} is invalid") });
     }
-    let proc_system = read_u32(stream, game_system + PROC_SYSTEM_OFFSET)?;
+    let proc_system = read_u32(stream, game_system + PROC_SYSTEM_OFFSET, no_ack_mode)?;
     if !valid_ram_pointer(proc_system) {
         return Ok(LiveHpProbe { matched: 0, diagnostic: format!("proc-system pointer 0x{proc_system:08x} is invalid") });
     }
-    let battle_proc = read_u32(stream, proc_system + CURRENT_PROC_OFFSET)?;
+    let battle_proc = read_u32(stream, proc_system + CURRENT_PROC_OFFSET, no_ack_mode)?;
     if !valid_ram_pointer(battle_proc) {
         return Ok(LiveHpProbe { matched: 0, diagnostic: format!("current-proc pointer 0x{battle_proc:08x} is invalid") });
     }
-    let overlay = read_u32(stream, battle_proc + PROC_OVERLAY_OFFSET)?;
+    // The overlay ID and battle-module pointer are inside one small contiguous
+    // block. Read them together to save a GDB round trip on every poll.
+    let proc_data = read_mem(stream, battle_proc + PROC_OVERLAY_OFFSET, 0x14, no_ack_mode)?;
+    let overlay = u32::from_le_bytes(proc_data[0..4].try_into().unwrap());
     if overlay != BATTLE_OVERLAY_ID {
         return Ok(LiveHpProbe { matched: 0, diagnostic: format!("battle not active (current overlay {overlay}, expected {BATTLE_OVERLAY_ID})") });
     }
-    let main = read_u32(stream, battle_proc + PROC_WORK_OFFSET)?;
+    let main_offset = (PROC_WORK_OFFSET - PROC_OVERLAY_OFFSET) as usize;
+    let main = u32::from_le_bytes(proc_data[main_offset..main_offset + 4].try_into().unwrap());
     if !valid_ram_pointer(main) {
         return Ok(LiveHpProbe { matched: 0, diagnostic: format!("battle-module pointer 0x{main:08x} is invalid") });
     }
-    let party_data = read_mem(stream, main + BATTLE_PARTIES_OFFSET, BATTLE_PARTY_STRIDE)?;
+    let party_data = read_mem(stream, main + BATTLE_PARTIES_OFFSET, BATTLE_PARTY_STRIDE, no_ack_mode)?;
     let count = u32::from_le_bytes(party_data[0x18..0x1C].try_into().unwrap()).min(6) as usize;
     for battle_slot in 0..count {
         let start = battle_slot * 4;
         let mon = u32::from_le_bytes(party_data[start..start + 4].try_into().unwrap());
         if !valid_ram_pointer(mon) { continue; }
-        let data = read_mem(stream, mon, BATTLE_MON_READ_SIZE)?;
+        let data = read_mem(stream, mon, BATTLE_MON_READ_SIZE, no_ack_mode)?;
         let species = u16::from_le_bytes([data[BATTLE_MON_SPECIES_OFFSET], data[BATTLE_MON_SPECIES_OFFSET + 1]]);
         let max_hp = u16::from_le_bytes([data[BATTLE_MON_MAX_HP_OFFSET], data[BATTLE_MON_MAX_HP_OFFSET + 1]]);
         let hp = u16::from_le_bytes([data[BATTLE_MON_HP_OFFSET], data[BATTLE_MON_HP_OFFSET + 1]]);
@@ -407,10 +427,22 @@ fn melon_ds_loop(shared: Shared, terminal_ui: bool) {
                     stream.write_all(b"+")?;
                     send_packet(&mut stream, b"qSupported:")?;
                     report_event(&shared, terminal_ui, "Sent GDB handshake");
-                    let _ = read_packet(&mut stream).map_err(|e| {
+                    let supported = read_packet(&mut stream, true).map_err(|e| {
                         std::io::Error::new(e.kind(), format!("GDB qSupported reply: {e}"))
                     })?;
-                    report_event(&shared, terminal_ui, "GDB handshake accepted; continuing emulation");
+                    let supports_no_ack = supported.windows(b"QStartNoAckMode+".len())
+                        .any(|feature| feature == b"QStartNoAckMode+");
+                    let no_ack_mode = if supports_no_ack {
+                        send_packet(&mut stream, b"QStartNoAckMode")?;
+                        read_packet(&mut stream, true)? == b"OK"
+                    } else {
+                        false
+                    };
+                    report_event(&shared, terminal_ui, if no_ack_mode {
+                        "GDB connected; no-ack mode enabled, emulation continuing"
+                    } else {
+                        "GDB connected; using standard acknowledgements, emulation continuing"
+                    });
                     handshake_accepted = true;
                     retry_delay = RETRY_INITIAL;
                     send_packet(&mut stream, b"c")?;
@@ -421,7 +453,7 @@ fn melon_ds_loop(shared: Shared, terminal_ui: bool) {
                     // Closing it on a transient game-code or pointer miss can wedge
                     // melonDS 1.1's stub, which does not clean up every EOF path.
                     loop {
-                        match read_mem(&mut stream, 0x023F_FE0C, 6) {
+                        match read_mem(&mut stream, 0x023F_FE0C, 6, no_ack_mode) {
                             Ok(game_code) if game_code == b"IMWE01" => break,
                             Ok(game_code) => {
                                 let found = String::from_utf8_lossy(&game_code);
@@ -440,7 +472,7 @@ fn melon_ds_loop(shared: Shared, terminal_ui: bool) {
                     }
 
                     let save_image = loop {
-                        match find_save_image(&mut stream) {
+                        match find_save_image(&mut stream, no_ack_mode) {
                             Ok(save) => break save,
                             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                                 set_status(&shared, "melonDS waiting for save", format!(
@@ -453,14 +485,16 @@ fn melon_ds_loop(shared: Shared, terminal_ui: bool) {
                     };
 
                     loop {
-                        match read_party(&mut stream, save_image) {
+                        match read_party(&mut stream, save_image, no_ack_mode) {
                             Ok(mut party) => {
-                                let live_diagnostic = match overlay_live_hp(&mut stream, &mut party) {
+                                let live_diagnostic = match overlay_live_hp(&mut stream, &mut party, no_ack_mode) {
                                     Ok(probe) => {
                                         // Keep diagnostics quiet unless the observed
                                         // candidate layout result changes.
                                         if probe.diagnostic != last_live_diagnostic {
-                                            report_event(&shared, terminal_ui, format!("Live HP probe: {}", probe.diagnostic));
+                                            if !terminal_ui {
+                                                report_event(&shared, terminal_ui, format!("Live HP probe: {}", probe.diagnostic));
+                                            }
                                             last_live_diagnostic = probe.diagnostic.clone();
                                         }
                                         if !party.is_empty() && probe.matched == party.len() {
@@ -477,7 +511,11 @@ fn melon_ds_loop(shared: Shared, terminal_ui: bool) {
                                     Err(e) => return Err(std::io::Error::new(e.kind(), format!("live HP read: {e}"))),
                                 };
                                 let mut current = shared.write().unwrap();
-                                current.source = "melonDS 1.1 · read-only".into();
+                                current.source = if no_ack_mode {
+                                    "melonDS 1.1 · read-only · no-ack".into()
+                                } else {
+                                    "melonDS 1.1 · read-only".into()
+                                };
                                 current.party = party;
                                 current.note = format!("Live party from verified Boundless Black 2 Gen 5 save layout. {live_diagnostic}");
                                 drop(current);
