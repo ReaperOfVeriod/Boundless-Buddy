@@ -34,3 +34,9 @@ The tracker connects automatically and shows a terminal dashboard. Use `cargo ru
 - **No party data:** Check that Boundless Black 2 is loaded, the save is open, and the ARM9 GDB stub is enabled on port `3333`.
 - **The tracker cannot connect:** Keep melonDS open and try again. If it previously lost a GDB connection, restart melonDS.
 - **Sprites are missing:** Check your internet connection.
+
+## Documentation
+
+- [Technical notes](docs/TECHNICAL.md): memory layouts, GDB flow, decoding, API, and known limits.
+- [Validation checklist](docs/TEST_PLAN.md): confirmed behavior and follow-up checks.
+- [Contributing](CONTRIBUTING.md): development setup and change guidelines.
